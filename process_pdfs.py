@@ -16,7 +16,7 @@ def get_pdf_paths():
 
 def convert_all_pdfs():
     '''
-    Convierte todos los pdf de input/ a markdown en out/ y borra el original si el markdown se escribio bien.
+    Convierte todos los pdf de input/ a markdown en out/ y borra el original si el markdown se escribio bien. Si el pdf no tiene texto lo deja en input/ y no escribe nada.
     '''
     OUTPUT_DIR.mkdir(exist_ok=True)
     markitdown = MarkItDown()
@@ -32,6 +32,11 @@ def convert_all_pdfs():
             result = markitdown.convert(pdf_path)
         except Exception as error:
             print(f'error convirtiendo {pdf_path.name}: {error}')
+            continue
+
+        # un pdf escaneado no tiene texto, dejamos el original para no perderlo
+        if result.markdown.strip() == '':
+            print(f'sin texto, no lo convertimos: {pdf_path.name}')
             continue
 
         output_path.write_text(result.markdown, encoding='utf-8')
