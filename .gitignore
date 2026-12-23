@@ -171,3 +171,4 @@ src/.DS_Store
 input/
 out/
 watch.log
+watch.lock

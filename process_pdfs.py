@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 from markitdown import MarkItDown
 
@@ -7,10 +6,12 @@ BASE_DIR = Path(__file__).resolve().parent
 INPUT_DIR = BASE_DIR / 'input'
 OUTPUT_DIR = BASE_DIR / 'out'
 
-# la consola de windows usa cp1252 por default y rompe con nombres de archivo con tildes
-# con pythonw no hay consola y stdout es None
-if sys.stdout is not None:
-    sys.stdout.reconfigure(encoding='utf-8')
+
+def get_pdf_paths():
+    '''
+    Devuelve los pdf de input/ ordenados por nombre, sin importar si la extension viene en mayuscula.
+    '''
+    return sorted(path for path in INPUT_DIR.glob('*') if path.suffix.lower() == '.pdf')
 
 
 def convert_all_pdfs():
@@ -19,7 +20,7 @@ def convert_all_pdfs():
     '''
     OUTPUT_DIR.mkdir(exist_ok=True)
     markitdown = MarkItDown()
-    pdf_paths = sorted(INPUT_DIR.glob('*.pdf'))
+    pdf_paths = get_pdf_paths()
 
     if len(pdf_paths) == 0:
         print('no hay pdfs en input/')
@@ -35,6 +36,8 @@ def convert_all_pdfs():
 
         output_path.write_text(result.markdown, encoding='utf-8')
         pdf_path.unlink()
+        # windows deja este archivo al lado cuando copiamos un pdf bajado de internet
+        pdf_path.with_name(f'{pdf_path.name}:Zone.Identifier').unlink(missing_ok=True)
         print(f'ok: {pdf_path.name} -> {output_path.name}')
 
 

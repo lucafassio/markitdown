@@ -1,14 +1,13 @@
-import ctypes
+import fcntl
 import math
 import sys
 import time
-from process_pdfs import BASE_DIR, INPUT_DIR, convert_all_pdfs
+from process_pdfs import BASE_DIR, INPUT_DIR, convert_all_pdfs, get_pdf_paths
 
 
 DEBOUNCE_SECONDS = 5
 POLL_SECONDS = 0.5
-LOG_PATH = BASE_DIR / 'watch.log'
-ERROR_ALREADY_EXISTS = 183
+LOCK_PATH = BASE_DIR / 'watch.lock'
 
 
 def snapshot_pdfs():
@@ -16,7 +15,7 @@ def snapshot_pdfs():
     Devuelve el conjunto (nombre, tamano, mtime) de los pdf en input/. Si un archivo se sigue copiando cambia el tamano o el mtime.
     '''
     entries = set()
-    for pdf_path in INPUT_DIR.glob('*.pdf'):
+    for pdf_path in get_pdf_paths():
         try:
             stat = pdf_path.stat()
         except FileNotFoundError:
@@ -64,24 +63,23 @@ def watch():
         time.sleep(POLL_SECONDS)
 
 
-def already_running():
+def lock_watcher():
     '''
-    Usa un mutex con nombre de windows para que no corran dos watchers a la vez sobre input/.
+    Toma un lock sobre watch.lock para que no corran dos watchers a la vez sobre input/. Devuelve None si ya lo tiene otro.
     '''
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    # el handle no se cierra nunca, asi que el mutex vive lo que vive el proceso
-    kernel32.CreateMutexW(None, False, 'markitdown_watch_input')
-    return ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+    lock_file = open(LOCK_PATH, 'w')
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return None
+    return lock_file
 
 
 if __name__ == '__main__':
-    # con pythonw no hay consola, todo va a watch.log
-    if sys.stdout is None:
-        log_file = open(LOG_PATH, 'a', encoding='utf-8', buffering=1)
-        sys.stdout = log_file
-        sys.stderr = log_file
-
-    if already_running():
+    # guardamos el archivo abierto porque el lock vive lo que vive el proceso
+    lock_file = lock_watcher()
+    if lock_file is None:
         print('ya hay un watcher corriendo, salgo', flush=True)
         sys.exit(0)
 

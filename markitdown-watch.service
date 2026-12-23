@@ -1,0 +1,11 @@
+[Unit]
+Description=Convierte a markdown los pdf que entran en input/
+
+[Service]
+ExecStart=%h/lab/projects/_infra/markitdown/.venv/bin/python %h/lab/projects/_infra/markitdown/watch_input.py
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
