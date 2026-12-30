@@ -23,6 +23,10 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.
 # markitdown los toma como texto comun y copia los codigos de adentro
 RAW_EXTENSIONS = {'.rtf', '.eml', '.mht', '.mhtml', '.svg', '.ps', '.eps'}
 PLAIN_EXTENSIONS = {'.txt', '.text', '.md', '.markdown', '.csv', '.tsv', '.log', '.tex', '.bib', '.rst', '.org', '.srt', '.vtt'}
+HTML_EXTENSIONS = {'.html', '.htm'}
+DATA_EXTENSIONS = {'.json', '.jsonl', '.xml', '.rss', '.atom', '.ipynb'}
+OFFICE_EXTENSIONS = {'.docx', '.pptx', '.xlsx', '.epub'}
+KNOWN_EXTENSIONS = PLAIN_EXTENSIONS | HTML_EXTENSIONS | DATA_EXTENSIONS | OFFICE_EXTENSIONS | {'.pdf', '.xls', '.msg', '.zip'}
 IMAGE_MARK = re.compile(r'!\[[^\]]*\]\([^)]*\)')
 
 
@@ -91,15 +95,47 @@ def find_charset(data, extension):
     except UnicodeDecodeError:
         pass
 
-    # un texto viejo de windows en español o en ingles
-    if extension in PLAIN_EXTENSIONS:
-        try:
-            data.decode('cp1252')
-            return 'cp1252'
-        except UnicodeDecodeError:
-            pass
+    # un texto viejo de windows en español o en ingles, salvo que la pagina diga otra cosa
+    if extension in PLAIN_EXTENSIONS | HTML_EXTENSIONS:
+        declared = re.search(rb'charset=["\']?([\w-]+)', data[:4096]) if extension in HTML_EXTENSIONS else None
+
+        for charset in ([declared.group(1).decode('ascii')] if declared else []) + ['cp1252']:
+            try:
+                data.decode(charset)
+                return charset
+            except (UnicodeDecodeError, LookupError):
+                continue
 
     return None
+
+
+def find_extension(name, data):
+    '''
+    Devuelve la extension en minuscula. Si no es una conocida la busca en el contenido, para aplicarle los mismos controles.
+    '''
+    extension = Path(name).suffix.lower()
+    if extension in KNOWN_EXTENSIONS | IMAGE_EXTENSIONS | RAW_EXTENSIONS:
+        return extension
+    if data.startswith(b'%PDF-') and find_charset(data, extension) is None:
+        return '.pdf'
+
+    if data.startswith(b'PK') and zipfile.is_zipfile(io.BytesIO(data)):
+        with zipfile.ZipFile(io.BytesIO(data)) as package:
+            names = set(package.namelist())
+        markers = {'word/document.xml': '.docx', 'ppt/presentation.xml': '.pptx', 'xl/workbook.xml': '.xlsx', 'META-INF/container.xml': '.epub'}
+        return next((found for marker, found in markers.items() if marker in names), extension)
+
+    if data.startswith(b'\xd0\xcf\x11\xe0'):
+        import olefile
+
+        with olefile.OleFileIO(io.BytesIO(data)) as package:
+            names = {path[0] for path in package.listdir()}
+        if '__properties_version1.0' in names:
+            return '.msg'
+        if names & {'Workbook', 'Book'}:
+            return '.xls'
+
+    return extension
 
 
 def count_chars(markdown, extension=''):
@@ -132,8 +168,8 @@ def add_notebook_outputs(data):
     for cell in notebook.get('cells', []):
         cells.append(cell)
 
-        for output in cell.get('outputs', []):
-            content = output.get('data', {})
+        for output in cell.get('outputs') or []:
+            content = output.get('data') or {}
             text = output.get('text') or content.get('text/plain') or output.get('traceback') or ''
             text = text if isinstance(text, str) else ''.join(text)
             image_count += any(key.startswith('image/') for key in content)
@@ -163,9 +199,16 @@ def is_scan(page):
 
     width, height = page.get_size()
 
-    # algunos escaneres guardan la imagen adentro de un formulario
-    for item in page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE, pdfium_raw.FPDF_PAGEOBJ_FORM], max_depth=1):
-        left, bottom, right, top = item.get_bounds()
+    for image in page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE]):
+        bounds = image.get_bounds()
+        container = image.container
+
+        # si esta adentro de un formulario, sus medidas son las del formulario
+        while container is not None:
+            bounds = container.get_matrix().on_rect(*bounds)
+            container = container.container
+
+        left, bottom, right, top = bounds
         if (right - left) * (top - bottom) >= width * height * SCAN_AREA:
             return True
 
@@ -225,7 +268,7 @@ def count_images(data, markdown):
     Cuenta las imagenes y graficos de un docx, pptx, xlsx o epub. Mira las dos cosas porque una imagen repetida se guarda una sola vez, y markitdown puede saltearse alguna.
     '''
     with zipfile.ZipFile(io.BytesIO(data)) as package:
-        names = [name for name in package.namelist() if not name.startswith('docProps/')]
+        names = [name for name in package.namelist() if not name.startswith('docProps/') and not name.endswith('/')]
     stored_count = sum('/media/' in name or '/charts/chart' in name or Path(name).suffix.lower() in IMAGE_EXTENSIONS for name in names)
     return max(stored_count, len(IMAGE_MARK.findall(markdown)))
 
@@ -300,9 +343,12 @@ def convert_data(name, data):
     '''
     from markitdown import StreamInfo
 
-    extension = Path(name).suffix.lower()
     if len(data) == 0:
         raise Unconvertible('esta vacio')
+    try:
+        extension = find_extension(name, data)
+    except Exception as error:
+        raise Unconvertible(explain(error)) from error
     if extension in IMAGE_EXTENSIONS:
         raise Unconvertible('es una imagen')
     if extension in RAW_EXTENSIONS:
@@ -312,26 +358,27 @@ def convert_data(name, data):
         if extension == '.zip':
             return convert_zip(data)
 
-        is_pdf = extension == '.pdf' or data.startswith(b'%PDF-')
         source = data
         image_count = 0
+        charset = None
         if extension == '.ipynb':
             source, image_count = add_notebook_outputs(data)
-        charset = None if is_pdf else find_charset(source, extension)
+        if extension == '.msg':
+            check_outlook(data)
+        if extension not in OFFICE_EXTENSIONS | {'.pdf', '.xls', '.msg'}:
+            charset = find_charset(source, extension)
+            if charset is None and extension in KNOWN_EXTENSIONS and b'\0' in source:
+                raise Unconvertible('por adentro no es un texto')
+
         stream_info = StreamInfo(extension=extension or None, filename=Path(name).name, charset=charset)
         markdown = build_markitdown(extension).convert_stream(io.BytesIO(source), stream_info=stream_info).markdown
+        char_count = count_chars(markdown, extension)
 
-        # sin una extension conocida sabemos que era por el titulo fijo que pone markitdown
-        is_outlook = extension == '.msg' or (data.startswith(b'\xd0\xcf\x11\xe0') and markdown.startswith('# Email Message'))
-        if is_outlook:
-            check_outlook(data)
-        char_count = count_chars(markdown, '.msg' if is_outlook else extension)
-
-        if is_pdf:
+        if extension == '.pdf':
             return markdown, check_pdf(data, char_count)
         if char_count == 0:
             raise Unconvertible('salio sin texto')
-        if data.startswith(b'PK') and zipfile.is_zipfile(io.BytesIO(data)):
+        if extension in OFFICE_EXTENSIONS:
             image_count = count_images(data, markdown)
         if char_count < image_count * MIN_CHARS_PER_IMAGE:
             raise Unconvertible(f'casi sin texto: {char_count} letras y {image_count} imagenes')
@@ -372,5 +419,9 @@ def convert_file(input_path, output_path):
 if __name__ == '__main__':
     if len(sys.argv) != 3:
         sys.exit('uso: python convert_file.py <entrada> <salida.md>')
-    cut_network()
+    try:
+        cut_network()
+    except OSError as error:
+        print(json.dumps({'ok': False, 'motivo': f'no se pudo cortar la red, asi que no se convirtio: {error.strerror}'}))
+        sys.exit(0)
     print('\n' + json.dumps(convert_file(Path(sys.argv[1]), Path(sys.argv[2]))))
