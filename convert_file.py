@@ -97,7 +97,7 @@ def find_charset(data, extension):
 
     # un texto viejo de windows en español o en ingles, salvo que la pagina diga otra cosa
     if extension in PLAIN_EXTENSIONS | HTML_EXTENSIONS:
-        declared = re.search(rb'charset=["\']?([\w-]+)', data[:4096]) if extension in HTML_EXTENSIONS else None
+        declared = re.search(rb'charset=["\']?([\w-]+)', data[:4096], re.IGNORECASE) if extension in HTML_EXTENSIONS else None
 
         for charset in ([declared.group(1).decode('ascii')] if declared else []) + ['cp1252']:
             try:
@@ -109,6 +109,16 @@ def find_charset(data, extension):
     return None
 
 
+def opens_as_pdf(data):
+    import pypdfium2
+
+    try:
+        pypdfium2.PdfDocument(data).close()
+        return True
+    except pypdfium2.PdfiumError:
+        return False
+
+
 def find_extension(name, data):
     '''
     Devuelve la extension en minuscula. Si no es una conocida la busca en el contenido, para aplicarle los mismos controles.
@@ -116,7 +126,8 @@ def find_extension(name, data):
     extension = Path(name).suffix.lower()
     if extension in KNOWN_EXTENSIONS | IMAGE_EXTENSIONS | RAW_EXTENSIONS:
         return extension
-    if data.startswith(b'%PDF-') and find_charset(data, extension) is None:
+    # un pdf puede ser todo texto simple por adentro, y una nota puede empezar igual que un pdf
+    if data.startswith(b'%PDF-') and (find_charset(data, extension) is None or opens_as_pdf(data)):
         return '.pdf'
 
     if data.startswith(b'PK') and zipfile.is_zipfile(io.BytesIO(data)):
@@ -144,7 +155,7 @@ def count_chars(markdown, extension=''):
     '''
     text = re.sub(r'<!--.*?-->|\(cid:\d+\)', '', IMAGE_MARK.sub('', markdown), flags=re.DOTALL)
     if extension in ('.xlsx', '.xls'):
-        text = re.sub(r'^## .*$', '', text, flags=re.MULTILINE).replace('NaN', '')
+        text = re.sub(r'^## .*$|\bNaN\b|Unnamed: \d+', '', text, flags=re.MULTILINE)
     if extension == '.msg':
         text = text.partition('## Content')[2]
     if extension == '.ipynb':
@@ -422,6 +433,7 @@ if __name__ == '__main__':
     try:
         cut_network()
     except OSError as error:
-        print(json.dumps({'ok': False, 'motivo': f'no se pudo cortar la red, asi que no se convirtio: {error.strerror}'}))
+        # el problema no es del archivo: pasajera dice que vale la pena probar de nuevo
+        print(json.dumps({'ok': False, 'motivo': f'no se pudo cortar la red, asi que no se convirtio: {error.strerror}', 'pasajera': True}))
         sys.exit(0)
     print('\n' + json.dumps(convert_file(Path(sys.argv[1]), Path(sys.argv[2]))))
