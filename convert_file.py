@@ -20,6 +20,7 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.
 # markitdown los toma como texto comun y copia los codigos de adentro
 RAW_EXTENSIONS = {'.rtf', '.eml', '.mht', '.mhtml', '.svg', '.ps', '.eps'}
 PLAIN_EXTENSIONS = {'.txt', '.text', '.md', '.markdown', '.csv', '.tsv', '.log', '.tex', '.bib', '.rst', '.org', '.srt', '.vtt'}
+IMAGE_MARK = re.compile(r'!\[[^\]]*\]\([^)]*\)')
 
 
 class Unconvertible(Exception):
@@ -99,7 +100,7 @@ def count_chars(markdown):
     '''
     Cuenta letras y numeros de verdad, sin las marcas que agrega markitdown.
     '''
-    text = re.sub(r'!\[[^\]]*\]\([^)]*\)|<!--.*?-->|\(cid:\d+\)', '', markdown, flags=re.DOTALL)
+    text = re.sub(r'<!--.*?-->|\(cid:\d+\)', '', IMAGE_MARK.sub('', markdown), flags=re.DOTALL)
     return sum(char.isalnum() for char in text)
 
 
@@ -145,9 +146,13 @@ def check_pdf(data, char_count):
     return None
 
 
-def count_office_images(data):
+def count_images(data, markdown):
+    '''
+    Cuenta las imagenes de un docx o pptx. Mira las dos cosas porque una imagen repetida se guarda una sola vez, y markitdown puede saltearse alguna.
+    '''
     with zipfile.ZipFile(io.BytesIO(data)) as package:
-        return sum('/media/' in name for name in package.namelist())
+        stored_count = sum('/media/' in name for name in package.namelist())
+    return max(stored_count, len(IMAGE_MARK.findall(markdown)))
 
 
 def explain(error):
@@ -243,7 +248,7 @@ def convert_data(name, data):
         if char_count == 0:
             raise Unconvertible('salio sin texto')
         if extension in ('.docx', '.pptx'):
-            image_count = count_office_images(data)
+            image_count = count_images(data, markdown)
             if char_count < image_count * MIN_CHARS_PER_IMAGE:
                 raise Unconvertible(f'casi sin texto: {char_count} letras y {image_count} imagenes')
         return markdown, None
