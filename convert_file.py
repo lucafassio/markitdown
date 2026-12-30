@@ -15,6 +15,9 @@ from pathlib import Path
 MIN_CHARS_PER_PAGE = 50
 MIN_CHARS_PER_IMAGE = 50
 MAX_MISSING_PAGES = 0.1
+# parte de la pagina que tapa una imagen para pensar que es un escaneo
+SCAN_AREA = 0.5
+MAX_CONTROL_CHARS = 0.01
 MAX_ZIP_BYTES = 500 * 1024 * 1024
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.avif', '.ico'}
 # markitdown los toma como texto comun y copia los codigos de adentro
@@ -75,7 +78,10 @@ def find_charset(data, extension):
     Elige la codificacion mirando el archivo entero, porque markitdown decide con el principio y puede romper las letras especiales. Devuelve None si no parece texto.
     '''
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
-        return 'utf-16'
+        # un binario cualquiera puede empezar igual, pero no da letras de verdad
+        text = data.decode('utf-16', errors='replace')
+        broken_count = sum(char == '\ufffd' or not (char.isprintable() or char.isspace()) for char in text)
+        return 'utf-16' if broken_count <= len(text) * MAX_CONTROL_CHARS else None
     if b'\0' in data:
         return None
 
@@ -96,51 +102,119 @@ def find_charset(data, extension):
     return None
 
 
-def count_chars(markdown):
+def count_chars(markdown, extension=''):
     '''
-    Cuenta letras y numeros de verdad, sin las marcas que agrega markitdown.
+    Cuenta letras y numeros de verdad, sin las marcas y los titulos fijos que agrega markitdown.
     '''
     text = re.sub(r'<!--.*?-->|\(cid:\d+\)', '', IMAGE_MARK.sub('', markdown), flags=re.DOTALL)
+    if extension in ('.xlsx', '.xls'):
+        text = re.sub(r'^## .*$', '', text, flags=re.MULTILINE).replace('NaN', '')
+    if extension == '.msg':
+        text = text.partition('## Content')[2]
+    if extension == '.ipynb':
+        text = re.sub(r'^```\w*$', '', text, flags=re.MULTILINE)
     return sum(char.isalnum() for char in text)
 
 
-def find_missing_pages(data):
+def add_notebook_outputs(data):
     '''
-    Busca las paginas de un pdf que tienen contenido pero nada de texto, como las escaneadas.
+    Agrega lo que imprimio cada celda de un notebook como texto, porque markitdown lo saltea.
+        Args:
+            data (bytes): contenido del .ipynb.
+        Returns:
+            data (bytes): notebook con una celda de texto despues de cada una que imprimio algo.
+            image_count (int): salidas que son solo imagenes y no se pueden pasar a texto.
+    '''
+    notebook = json.loads(data.decode('utf-8-sig'))
+    cells = []
+    image_count = 0
+
+    for cell in notebook.get('cells', []):
+        cells.append(cell)
+
+        for output in cell.get('outputs', []):
+            content = output.get('data', {})
+            text = output.get('text') or content.get('text/plain') or output.get('traceback') or ''
+            text = text if isinstance(text, str) else ''.join(text)
+            image_count += any(key.startswith('image/') for key in content)
+            if text.strip() != '':
+                cells.append({'cell_type': 'markdown', 'source': [f'```\n{text.rstrip()}\n```']})
+
+    return json.dumps({**notebook, 'cells': cells}).encode('utf-8'), image_count
+
+
+def check_outlook(data):
+    '''
+    Corta si el correo trae adjuntos, porque markitdown no los convierte.
+    '''
+    import olefile
+
+    with olefile.OleFileIO(io.BytesIO(data)) as message:
+        attachments = {path[0] for path in message.listdir() if path[0].startswith('__attach_version1.0')}
+    if len(attachments) > 0:
+        raise Unconvertible(f'el correo trae {len(attachments)} adjuntos que no se convierten')
+
+
+def is_scan(page):
+    '''
+    Dice si una imagen tapa buena parte de la pagina.
+    '''
+    import pypdfium2.raw as pdfium_raw
+
+    width, height = page.get_size()
+
+    # algunos escaneres guardan la imagen adentro de un formulario
+    for item in page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE, pdfium_raw.FPDF_PAGEOBJ_FORM], max_depth=1):
+        left, bottom, right, top = item.get_bounds()
+        if (right - left) * (top - bottom) >= width * height * SCAN_AREA:
+            return True
+
+    return False
+
+
+def inspect_pages(data):
+    '''
+    Busca las paginas de un pdf que tienen contenido pero les falta el texto. Una escaneada puede traer apenas el numero de pagina.
         Args:
             data (bytes): contenido del pdf.
         Returns:
             missing (list): numeros de esas paginas, desde 1.
             page_count (int): cantidad de paginas.
+            char_count (int): letras que tiene el pdf, leidas por otro camino que el de markitdown.
     '''
     import pypdfium2
 
     missing = []
+    char_count = 0
     document = pypdfium2.PdfDocument(data)
 
     for index in range(len(document)):
         page = document[index]
         text_page = page.get_textpage()
-        has_text = any(char.isalnum() for char in text_page.get_text_range())
-        if not has_text and next(page.get_objects(max_depth=1), None) is not None:
+        page_chars = sum(char.isalnum() for char in text_page.get_text_range())
+        char_count += page_chars
+        has_content = next(page.get_objects(max_depth=1), None) is not None
+        if (page_chars == 0 and has_content) or (page_chars < MIN_CHARS_PER_PAGE and is_scan(page)):
             missing.append(index + 1)
         text_page.close()
         page.close()
 
-    return missing, len(document)
+    return missing, len(document), char_count
 
 
 def check_pdf(data, char_count):
     '''
     Corta si al pdf le falta demasiado texto. Devuelve un aviso si faltan pocas paginas, o None.
     '''
-    missing, page_count = find_missing_pages(data)
+    missing, page_count, expected_count = inspect_pages(data)
     shown = ', '.join(str(number) for number in missing[:10]) + (', ...' if len(missing) > 10 else '')
 
     if len(missing) > 0 and len(missing) >= page_count * MAX_MISSING_PAGES:
         raise Unconvertible(f'sin texto en {len(missing)} de {page_count} paginas ({shown}): parece escaneado')
     if char_count < page_count * MIN_CHARS_PER_PAGE:
         raise Unconvertible(f'casi sin texto: {char_count} letras en {page_count} paginas')
+    if char_count < expected_count / 2:
+        raise Unconvertible(f'salio incompleto: {char_count} letras de unas {expected_count}')
     if len(missing) > 0:
         return f'sin texto en las paginas {shown}'
     return None
@@ -148,10 +222,11 @@ def check_pdf(data, char_count):
 
 def count_images(data, markdown):
     '''
-    Cuenta las imagenes de un docx o pptx. Mira las dos cosas porque una imagen repetida se guarda una sola vez, y markitdown puede saltearse alguna.
+    Cuenta las imagenes y graficos de un docx, pptx, xlsx o epub. Mira las dos cosas porque una imagen repetida se guarda una sola vez, y markitdown puede saltearse alguna.
     '''
     with zipfile.ZipFile(io.BytesIO(data)) as package:
-        stored_count = sum('/media/' in name for name in package.namelist())
+        names = [name for name in package.namelist() if not name.startswith('docProps/')]
+    stored_count = sum('/media/' in name or '/charts/chart' in name or Path(name).suffix.lower() in IMAGE_EXTENSIONS for name in names)
     return max(stored_count, len(IMAGE_MARK.findall(markdown)))
 
 
@@ -238,19 +313,30 @@ def convert_data(name, data):
             return convert_zip(data)
 
         is_pdf = extension == '.pdf' or data.startswith(b'%PDF-')
-        charset = None if is_pdf else find_charset(data, extension)
+        source = data
+        image_count = 0
+        if extension == '.ipynb':
+            source, image_count = add_notebook_outputs(data)
+        charset = None if is_pdf else find_charset(source, extension)
         stream_info = StreamInfo(extension=extension or None, filename=Path(name).name, charset=charset)
-        markdown = build_markitdown(extension).convert_stream(io.BytesIO(data), stream_info=stream_info).markdown
-        char_count = count_chars(markdown)
+        markdown = build_markitdown(extension).convert_stream(io.BytesIO(source), stream_info=stream_info).markdown
+
+        # sin una extension conocida sabemos que era por el titulo fijo que pone markitdown
+        is_outlook = extension == '.msg' or (data.startswith(b'\xd0\xcf\x11\xe0') and markdown.startswith('# Email Message'))
+        if is_outlook:
+            check_outlook(data)
+        char_count = count_chars(markdown, '.msg' if is_outlook else extension)
 
         if is_pdf:
             return markdown, check_pdf(data, char_count)
         if char_count == 0:
             raise Unconvertible('salio sin texto')
-        if extension in ('.docx', '.pptx'):
+        if data.startswith(b'PK') and zipfile.is_zipfile(io.BytesIO(data)):
             image_count = count_images(data, markdown)
-            if char_count < image_count * MIN_CHARS_PER_IMAGE:
-                raise Unconvertible(f'casi sin texto: {char_count} letras y {image_count} imagenes')
+        if char_count < image_count * MIN_CHARS_PER_IMAGE:
+            raise Unconvertible(f'casi sin texto: {char_count} letras y {image_count} imagenes')
+        if extension == '.ipynb' and image_count > 0:
+            return markdown, f'no entraron {image_count} graficos'
         return markdown, None
     except Unconvertible:
         raise
