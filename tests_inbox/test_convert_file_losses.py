@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import subprocess
@@ -514,3 +515,148 @@ def test_reports_json_error_when_cut_network_fails(tmp_path):
     assert payload['ok'] is False
     assert 'red' in payload['motivo'].lower()
     assert not output.exists()
+
+
+# PDF 100% ASCII sin extension, Excel con Unnamed: N y HTML con CHARSET en mayuscula
+
+def _build_ascii_pdf(objects):
+    output = bytearray(b'%PDF-1.4\n')
+    offsets = [0]
+
+    for index, body in enumerate(objects, start=1):
+        offsets.append(len(output))
+        output.extend(f'{index} 0 obj\n'.encode('ascii'))
+        output.extend(body)
+        output.extend(b'\nendobj\n')
+
+    xref_pos = len(output)
+    output.extend(f'xref\n0 {len(offsets)}\n'.encode('ascii'))
+    output.extend(b'0000000000 65535 f \n')
+
+    for offset in offsets[1:]:
+        output.extend(f'{offset:010d} 00000 n \n'.encode('ascii'))
+
+    output.extend(
+        f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n'.encode('ascii')
+    )
+    raw = bytes(output)
+    assert raw.isascii()
+    return raw
+
+
+def _make_ascii_text_pdf(path, lines):
+    parts = ['BT', '/F1 12 Tf', '40 780 Td']
+
+    for index, line in enumerate(lines):
+        if index > 0:
+            parts.append('0 -18 Td')
+
+        parts.append(f'({_escape_pdf_text(line)}) Tj')
+
+    parts.append('ET')
+    stream = '\n'.join(parts).encode('ascii')
+
+    objects = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+        f'<< /Length {len(stream)} >>\nstream\n'.encode('ascii') + stream + b'\nendstream',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ]
+    path.write_bytes(_build_ascii_pdf(objects))
+    return path
+
+
+def _make_ascii_scan_pdf(path):
+    pixels = bytes([180] * 16)
+    image_stream = base64.a85encode(pixels, adobe=False) + b'~>'
+    page_stream = b'q 595 0 0 842 0 0 cm /Im1 Do Q\n'
+
+    objects = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>',
+        f'<< /Length {len(page_stream)} >>\nstream\n'.encode('ascii') + page_stream + b'\nendstream',
+        (
+            f'<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray '
+            f'/BitsPerComponent 8 /Filter /ASCII85Decode /Length {len(image_stream)} >>\nstream\n'
+        ).encode('ascii') + image_stream + b'\nendstream',
+    ]
+    path.write_bytes(_build_ascii_pdf(objects))
+    return path
+
+
+def test_converts_ascii_pdf_without_extension_as_pdf(tmp_path):
+    lines = [
+        'Documento de prueba en formato PDF sin comprimir y solo caracteres ASCII.',
+        'Contiene suficiente texto en la pagina para pasar la validacion normal.',
+    ]
+    source = _make_ascii_text_pdf(tmp_path / 'documento_ascii', lines)
+
+    payload, markdown = _assert_ok(source, tmp_path / 'documento_ascii.md')
+
+    assert payload['aviso'] is None
+    normalized = _normalize_whitespace(markdown)
+    assert 'Documento de prueba en formato PDF sin comprimir' in normalized
+    assert 'suficiente texto en la pagina' in normalized
+    assert '%PDF-' not in markdown
+    assert 'endobj' not in markdown
+    assert 'xref' not in markdown
+
+
+def test_rejects_ascii_scanned_pdf_without_extension(tmp_path):
+    source = _make_ascii_scan_pdf(tmp_path / 'escaneo')
+
+    payload = _assert_rejected(source, tmp_path / 'escaneo.md')
+
+    assert 'sin texto' in payload['motivo'].lower()
+
+
+def test_rejects_xlsx_with_only_whitespace_and_unnamed_column(tmp_path):
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = 'SoloGrafico'
+    sheet['A2'] = ' '
+    source = tmp_path / 'espacio.xlsx'
+    workbook.save(str(source))
+
+    payload = _assert_rejected(source, tmp_path / 'espacio.md')
+
+    assert 'sin texto' in payload['motivo'].lower()
+
+
+def test_rejects_xlsx_with_unnamed_columns_whitespace_and_image(tmp_path):
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = 'SoloGrafico'
+
+    for col in range(1, 9):
+        sheet.cell(row=2, column=col, value=' ')
+
+    image_path = _write_png(tmp_path / 'grafico.png')
+    sheet.add_image(XLImage(str(image_path)), 'A1')
+
+    source = tmp_path / 'columnas_espacio_img.xlsx'
+    workbook.save(str(source))
+
+    payload = _assert_rejected(source, tmp_path / 'columnas_espacio_img.md')
+
+    assert 'sin texto' in payload['motivo'].lower()
+
+
+def test_converts_html_declaring_uppercase_charset(tmp_path):
+    polish_text = '\u0105\u0107\u0119'
+    assert polish_text.encode('iso-8859-2') == b'\xb1\xe6\xea'
+    html = (
+        '<HTML><HEAD>'
+        '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; CHARSET=ISO-8859-2">'
+        f'</HEAD><BODY><P>Texto de prueba {polish_text}</P></BODY></HTML>'
+    )
+
+    source = tmp_path / 'pagina_charset_mayus.html'
+    source.write_bytes(html.encode('iso-8859-2'))
+
+    payload, markdown = _assert_ok(source, tmp_path / 'pagina_charset_mayus.md')
+
+    assert payload['aviso'] is None
+    assert polish_text in markdown
